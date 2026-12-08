@@ -1,0 +1,8 @@
+yt-dlp
+pydub
+ffmpeg-normalize
+customtkinter
+packaging
+shazamio
+aiohttp
+mutagen
