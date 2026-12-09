@@ -33,6 +33,24 @@ def resource_path(relative_path):
 
     return os.path.join(base_path, relative_path)
 
+class _YdlLogger:
+    """Envía advertencias y errores de yt-dlp al registro de la interfaz."""
+    def __init__(self, log_fn):
+        self._log = log_fn
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        self._log(f"[yt-dlp] {msg}")
+
+    def error(self, msg):
+        self._log(f"[yt-dlp] {msg}")
+
+
 class YouTubeConverterApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -131,17 +149,17 @@ class YouTubeConverterApp(ctk.CTk):
         # Smart Mode (ÚJ)
         self.switch_smart = ctk.CTkSwitch(self.quality_frame, text=self.t["smart_mode"], onvalue=True, offvalue=False)
         self.switch_smart.pack(side="right", padx=(10, 0))
-        self.switch_smart.select() # Alapból bekapcsolva
+        self.switch_smart.deselect()
 
         # AI Mode (ÚJ)
         self.switch_ai = ctk.CTkSwitch(self.quality_frame, text=self.t.get("ai_mode", "AI Mode"), onvalue=True, offvalue=False)
         self.switch_ai.pack(side="right", padx=(10, 0))
-        self.switch_ai.select()
+        self.switch_ai.deselect()
 
         # AI Trim (ÚJ)
         self.switch_trim = ctk.CTkSwitch(self.quality_frame, text=self.t.get("ai_trim", "AI Trim"), onvalue=True, offvalue=False)
         self.switch_trim.pack(side="right", padx=(10, 0))
-        self.switch_trim.select()
+        self.switch_trim.deselect()
 
         # Cookies Mode (ÚJ)
         self.cookies_frame = ctk.CTkFrame(self.main_frame, fg_color="transparent")
@@ -228,15 +246,12 @@ class YouTubeConverterApp(ctk.CTk):
             self.log(self.t["folder_open_error"].format(e))
 
     def update_engine(self):
-        self.log(self.t["update_start"])
-        def run_update():
-            try:
-                subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"])
-                self.log(self.t["update_success"])
-            except Exception as e:
-                self.log(self.t["update_error"].format(e))
-        
-        threading.Thread(target=run_update, daemon=True).start()
+        # TeLoBajo: la actualización automática (pip install --upgrade sin versión
+        # fija) queda desactivada. Se actualiza de forma controlada editando la
+        # versión fijada en requirements.txt.
+        self.log(f"yt-dlp {yt_dlp.version.__version__}. Actualización automática "
+                 "desactivada: cambia la versión en requirements.txt y ejecuta "
+                 "'pip install -r requirements.txt'.")
 
     def browse_folder(self):
         folder = filedialog.askdirectory()
@@ -321,14 +336,16 @@ class YouTubeConverterApp(ctk.CTk):
             
             for i, filename in enumerate(files):
                 self.log(self.t["norm_item_log"].format(i+1, count, os.path.basename(filename)))
-                self.normalize_audio(filename, fmt, quality)
+                if not self.normalize_audio(filename, fmt, quality):
+                    raise RuntimeError("Falló la normalización; se conserva el audio descargado.")
 
             # 3. AI Trim (ÚJ)
             if trim_mode:
                 self.log("AI Trim: Analyzing and trimming...")
                 trimmer = SmartAudioHandler(self.log)
                 for filename in files:
-                    trimmer.trim_audio(filename)
+                    if not trimmer.trim_audio(filename, quality=quality):
+                        raise RuntimeError("Falló el recorte; se conserva el audio original.")
 
             # 4. AI Felismerés és Tag-elés
             if ai_mode:
@@ -379,36 +396,40 @@ class YouTubeConverterApp(ctk.CTk):
                 'remove_sponsor_segments': categories,
             })
 
+        # TeLoBajo: se eliminaron 'extractor_args' (player_client/player_skip) y el
+        # User-Agent fijo. 'player_skip: configs' provoca en yt-dlp 2026.x el error
+        # "cannot access local variable 'new_player_ytcfg'" y 'player_skip: js'
+        # impide resolver las firmas de YouTube. Se dejan los valores por defecto.
         ydl_opts = {
             'format': 'bestaudio/best',
-            'outtmpl': f'{self.download_folder}/%(title)s.%(ext)s',
+            'outtmpl': os.path.join(self.download_folder, '%(title)s [%(id)s].%(ext)s'),
+            'overwrites': False,
             'writethumbnail': True, # Borítókép letöltése
             'postprocessors': postprocessors,
             'progress_hooks': [self.progress_hook], # Progress bar frissítése
             'quiet': True,
-            'no_warnings': True,
-            'ignoreerrors': True, # Playlistnél ne álljon meg egy hiba miatt
+            'no_warnings': False,
+            'noprogress': True,
+            'logger': _YdlLogger(self.log),  # errores reales de yt-dlp al registro
+            # Con ignoreerrors=True, extract_info devolvía None y el error real se
+            # perdía ("Could not extract video info"). Ahora el error se propaga.
+            'ignoreerrors': False,
             'concurrent_fragment_downloads': 5, # Gyorsabb letöltés darabolással
-            # Anti-bot measures / "Sign in" bypass
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['android', 'web'],
-                    'player_skip': ['webpage', 'configs', 'js'],
-                }
-            },
-            'http_headers': {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
-            }
+            # Motores JavaScript para los desafíos de YouTube (firma / "n").
+            # yt-dlp solo habilita Deno por defecto; se añade Node.js.
+            # El script solucionador viene del paquete fijado yt-dlp-ejs
+            # (no se descargan componentes remotos).
+            'js_runtimes': {'deno': {}, 'node': {}},
         }
 
-        # 1. Prioritás: cookies.txt fájl
-        cookies_file = resource_path("cookies.txt")
-        if os.path.exists(cookies_file):
-            ydl_opts['cookiefile'] = cookies_file
-            self.log(f"Using cookies.txt: {cookies_file}")
-        elif use_cookies:
-            # 2. Prioritás: Böngésző sütik
-            ydl_opts['cookiesfrombrowser'] = (browser,)
+        # Cookies: solo si el usuario activa el interruptor (nunca automático).
+        if use_cookies:
+            cookies_file = resource_path("cookies.txt")
+            if os.path.exists(cookies_file):
+                ydl_opts['cookiefile'] = cookies_file
+                self.log(f"Using cookies.txt: {cookies_file}")
+            else:
+                ydl_opts['cookiesfrombrowser'] = (browser,)
 
         downloaded_files = []
 
@@ -425,8 +446,8 @@ class YouTubeConverterApp(ctk.CTk):
                 info = ydl.extract_info(url, download=False)
                 if info is None:
                     raise Exception("Could not extract video info")
-                    
-                if 'entries' in info:
+
+                if info.get('_type') == 'playlist' or 'entries' in info:
                     is_playlist = True
                     playlist_info = info
             except Exception as e:
@@ -453,10 +474,9 @@ class YouTubeConverterApp(ctk.CTk):
                 with yt_dlp.YoutubeDL(thread_opts) as ydl_worker:
                     try:
                         info_dict = ydl_worker.extract_info(video_url, download=True)
-                        filename = ydl_worker.prepare_filename(info_dict)
-                        final_filename = self._get_final_filename(filename, fmt)
-                        return final_filename
+                        return self._resolve_output_path(ydl_worker, info_dict, fmt)
                     except Exception as e:
+                        self.log(self.t["download_error"].format(e))
                         return None
 
             # ThreadPoolExecutor használata
@@ -488,21 +508,26 @@ class YouTubeConverterApp(ctk.CTk):
                         self.log("Hiba: Nem sikerült letölteni a videó adatait (info is None).")
                         return []
                         
-                    filename = ydl.prepare_filename(info)
-                    final_filename = self._get_final_filename(filename, fmt)
-                    
-                    if not os.path.exists(final_filename):
-                        # Ha a fájl nem létezik, lehet, hogy a yt-dlp máshogy nevezte el
-                        # Próbáljuk megkeresni a mappában a legfrissebb fájlt
-                        self.log(f"Keresés: {final_filename} nem található, alternatív keresés...")
-                        # Itt lehetne egy okosabb keresés, de egyelőre csak logolunk
-                    
+                    final_filename = self._resolve_output_path(ydl, info, fmt)
+                    if not final_filename:
+                        self.log("Error: el archivo de salida no se encontró tras la conversión.")
+                        return []
+
                     downloaded_files.append(final_filename)
                 except Exception as e:
                     self.log(self.t["download_error"].format(e))
                     return []
             
         return downloaded_files
+
+    def _resolve_output_path(self, ydl, info, fmt):
+        """Ruta real del archivo final (después de los postprocesadores)."""
+        for d in (info.get('requested_downloads') or []):
+            path = d.get('filepath')
+            if path and os.path.exists(path):
+                return path
+        guess = self._get_final_filename(ydl.prepare_filename(info), fmt)
+        return guess if os.path.exists(guess) else None
 
     def _get_final_filename(self, filename, fmt):
         base, _ = os.path.splitext(filename)
@@ -546,6 +571,8 @@ class YouTubeConverterApp(ctk.CTk):
             normalizer.add_media_file(input_file, output_file)
             normalizer.run_normalization()
             
+            if not os.path.isfile(output_file) or not os.path.getsize(output_file):
+                raise RuntimeError("Salida de normalización vacía")
             os.replace(output_file, input_file)
             return input_file
         except Exception as e:
@@ -603,8 +630,14 @@ class YouTubeConverterApp(ctk.CTk):
             if cover_url:
                 import urllib.request
                 try:
-                    with urllib.request.urlopen(cover_url) as response:
-                        cover_data = response.read()
+                    if not cover_url.startswith("https://"):
+                        raise ValueError("URL de portada no HTTPS")
+                    with urllib.request.urlopen(cover_url, timeout=10) as response:
+                        if not response.geturl().startswith("https://"):
+                            raise ValueError("Redirección no HTTPS")
+                        cover_data = response.read(5 * 1024 * 1024 + 1)
+                        if len(cover_data) > 5 * 1024 * 1024:
+                            cover_data = None
                 except:
                     pass
 
