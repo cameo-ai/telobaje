@@ -18,6 +18,7 @@ import yt_dlp
 from ffmpeg_normalize import FFmpegNormalize
 from localization import TRANSLATIONS, get_system_language
 from smart_audio import SmartAudioHandler
+from platforms import detect_platform, normalize_url
 
 # Megjelenés beállítása
 ctk.set_appearance_mode("Dark")  # Sötét mód a pro hatásért
@@ -308,6 +309,15 @@ class YouTubeConverterApp(ctk.CTk):
             self.log(self.t["error_no_link"])
             return
 
+        # TeLoBajo: solo se aceptan enlaces de YouTube y TikTok
+        url = normalize_url(url)
+        platform_name = detect_platform(url)
+        if platform_name is None:
+            self.log(self.t.get("error_unsupported_link",
+                                "Error: solo se admiten enlaces de YouTube o TikTok."))
+            return
+        self.log(f"Plataforma: {'YouTube' if platform_name == 'youtube' else 'TikTok'}")
+
         self.btn_download.configure(state="disabled")
         self.progressbar.set(0)
         self.log(self.t["start_log"].format(url, fmt.upper(), quality))
@@ -452,6 +462,7 @@ class YouTubeConverterApp(ctk.CTk):
             "aac": "aac"
         }
         preferred_codec = codec_map.get(fmt, "mp3")
+        platform_name = detect_platform(url)
 
         postprocessors = [
             {
@@ -459,11 +470,13 @@ class YouTubeConverterApp(ctk.CTk):
                 'preferredcodec': preferred_codec,
                 'preferredquality': quality,
             },
-            {'key': 'EmbedThumbnail'}, # Borítókép beágyazása
+            # La portada la incrusta _embed_cover() despues: si la imagen fallaba
+            # (frecuente en TikTok: WebP/HEIC) se perdia toda la descarga.
             {'key': 'FFmpegMetadata'}, # Metadata (cím, előadó) beágyazása
         ]
 
-        if smart_mode:
+        # SponsorBlock solo existe para YouTube
+        if smart_mode and platform_name == 'youtube':
             # Smart Mode: SponsorBlock integráció a felesleg kivágására
             categories = ['intro', 'outro', 'selfpromo', 'interaction', 'music_offtopic']
             postprocessors.append({
@@ -481,7 +494,11 @@ class YouTubeConverterApp(ctk.CTk):
         # impide resolver las firmas de YouTube. Se dejan los valores por defecto.
         ydl_opts = {
             'format': 'bestaudio/best',
-            'outtmpl': os.path.join(self.download_folder, '%(title)s [%(id)s].%(ext)s'),
+            # En TikTok el titulo es la descripcion con hashtags: autor + recorte + id.
+            'outtmpl': os.path.join(
+                self.download_folder,
+                '%(uploader)s - %(title).80B [%(id)s].%(ext)s' if platform_name == 'tiktok'
+                else '%(title)s [%(id)s].%(ext)s'),
             'overwrites': False,
             'writethumbnail': True, # Borítókép letöltése
             'postprocessors': postprocessors,
@@ -544,24 +561,21 @@ class YouTubeConverterApp(ctk.CTk):
             self.log(f"Playlist elemek száma: {total_items}. Párhuzamos letöltés indítása...")
 
             def download_entry(entry, name):
-                video_url = entry.get('url')
-                if not video_url:
+                video_url = entry.get('url') or entry.get('webpage_url')
+                if not video_url and platform_name == 'youtube':
                     video_url = f"https://www.youtube.com/watch?v={entry.get('id')}"
-                
-                # Külön szálon saját ydl példány, progress hook nélkül
+                if not video_url:
+                    return None
                 thread_opts = ydl_opts.copy()
                 thread_opts['progress_hooks'] = []
                 thread_opts['quiet'] = True
                 thread_opts['outtmpl'] = self._named_template(name)
                 thread_opts['noplaylist'] = True
-                
-                with yt_dlp.YoutubeDL(thread_opts) as ydl_worker:
-                    try:
-                        info_dict = ydl_worker.extract_info(video_url, download=True)
-                        return self._resolve_output_path(ydl_worker, info_dict, fmt)
-                    except Exception as e:
-                        self.log(self.t["download_error"].format(e))
-                        return None
+                try:
+                    return self._download_one(thread_opts, video_url, fmt)
+                except Exception as e:
+                    self.log(self.t["download_error"].format(e))
+                    return None
 
             # ThreadPoolExecutor használata
             max_workers = 5 # Egyszerre 5 videó
@@ -584,28 +598,91 @@ class YouTubeConverterApp(ctk.CTk):
                          self.log(f"Letöltve: {completed}/{total_items}")
 
         else:
-            # Ez egy sima videó - Hagyományos módszer
-            names = self._choose_names([info])
+            # Video individual
+            suggest = info
+            if platform_name == 'tiktok':
+                # En TikTok el titulo es la descripcion entera: se propone autor + recorte
+                desc = (info.get('title') or info.get('id') or '')[:80]
+                suggest = dict(info, title=f"{info.get('uploader') or 'TikTok'} - {desc}")
+            names = self._choose_names([suggest])
             if not names: return []
             ydl_opts['outtmpl'] = self._named_template(names[0])
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                try:
-                    info = ydl.extract_info(url, download=True)
-                    if info is None:
-                        self.log("Hiba: Nem sikerült letölteni a videó adatait (info is None).")
-                        return []
-                        
-                    final_filename = self._resolve_output_path(ydl, info, fmt)
-                    if not final_filename:
-                        self.log("Error: el archivo de salida no se encontró tras la conversión.")
-                        return []
-
-                    downloaded_files.append(final_filename)
-                except Exception as e:
-                    self.log(self.t["download_error"].format(e))
+            try:
+                final_filename = self._download_one(ydl_opts, url, fmt)
+                if not final_filename:
+                    self.log("Error: el archivo de salida no se encontro tras la conversion.")
                     return []
-            
+                downloaded_files.append(final_filename)
+            except Exception as e:
+                self.log(self.t["download_error"].format(e))
+                return []
+
         return downloaded_files
+
+    def _download_one(self, opts, url, fmt):
+        """Descarga y convierte un video; despues incrusta la portada (opcional)."""
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if info is None:
+                raise Exception("Could not extract video info")
+            path = self._resolve_output_path(ydl, info, fmt)
+        if path:
+            self._embed_cover(path, info)
+        return path
+
+    def _embed_cover(self, audio_path, info):
+        """Incrusta la miniatura como portada. Nunca hace fallar la descarga."""
+        thumb_paths = [t.get('filepath') for t in (info.get('thumbnails') or [])
+                       if t.get('filepath') and os.path.exists(t['filepath'])]
+        if not thumb_paths:
+            return
+        try:
+            import io
+            jpeg = None
+            try:
+                with Image.open(thumb_paths[-1]) as im:
+                    buf = io.BytesIO()
+                    im.convert('RGB').save(buf, 'JPEG', quality=90)
+                    jpeg = buf.getvalue()
+            except Exception:
+                res = subprocess.run(
+                    ['ffmpeg', '-v', 'error', '-i', thumb_paths[-1], '-frames:v', '1',
+                     '-f', 'image2', '-c:v', 'mjpeg', 'pipe:1'],
+                    capture_output=True, timeout=60)
+                if res.returncode == 0 and res.stdout:
+                    jpeg = res.stdout
+            if not jpeg:
+                self.log("Aviso: portada no valida; el audio se guarda sin portada.")
+                return
+            ext = os.path.splitext(audio_path)[1].lower()
+            if ext == '.mp3':
+                audio = MP3(audio_path, ID3=ID3)
+                if audio.tags is None:
+                    audio.add_tags()
+                audio.tags.delall('APIC')
+                audio.tags.add(APIC(encoding=3, mime='image/jpeg', type=3, desc='Cover', data=jpeg))
+                audio.save()
+            elif ext == '.ogg':
+                import base64
+                from mutagen.flac import Picture
+                pic = Picture()
+                pic.type, pic.mime, pic.data = 3, 'image/jpeg', jpeg
+                audio = OggVorbis(audio_path)
+                audio['metadata_block_picture'] = [base64.b64encode(pic.write()).decode('ascii')]
+                audio.save()
+            elif ext in ('.m4a', '.aac', '.mp4'):
+                from mutagen.mp4 import MP4, MP4Cover
+                audio = MP4(audio_path)
+                audio['covr'] = [MP4Cover(jpeg, imageformat=MP4Cover.FORMAT_JPEG)]
+                audio.save()
+        except Exception as e:
+            self.log(f"Aviso: no se pudo incrustar la portada ({e}); se guarda sin ella.")
+        finally:
+            for p in thumb_paths:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
     def _resolve_output_path(self, ydl, info, fmt):
         """Ruta real del archivo final (después de los postprocesadores)."""

@@ -29,6 +29,7 @@ def build_binary():
         "--add-data", f"{ctk_path}:customtkinter",
         "--add-data", "localization.py:.",
         "--add-data", "smart_audio.py:.",
+        "--add-data", "platforms.py:.",
         "--add-data", "ytdown.png:.",
         "--hidden-import", "PIL._tkinter_finder",
         "main.py"

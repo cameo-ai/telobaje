@@ -24,3 +24,5 @@ Thumbs.db
 
 # Scripts
 setup_github.sh
+
+*.bak

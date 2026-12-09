@@ -29,7 +29,7 @@ echo CustomTkinter path: %CTK_PATH%
 
 :: Build EXE
 echo Building EXE...
-pyinstaller --noconfirm --onefile --windowed --icon "ytdown.png" --name "YTDownMP3" --add-data "%CTK_PATH%;customtkinter" --add-data "localization.py;." --add-data "smart_audio.py;." main.py
+pyinstaller --noconfirm --onefile --windowed --icon "ytdown.png" --name "YTDownMP3" --add-data "%CTK_PATH%;customtkinter" --add-data "localization.py;." --add-data "smart_audio.py;." --add-data "platforms.py;." main.py
 
 if %errorlevel% neq 0 (
     echo Build failed!
