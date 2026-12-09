@@ -365,6 +365,85 @@ class YouTubeConverterApp(ctk.CTk):
         finally:
             self.after(0, lambda: self.btn_download.configure(state="normal"))
 
+    def _choose_names(self, entries):
+        """Confirm filenames on the GUI thread before downloading any media."""
+        done = threading.Event()
+        result = []
+        def safe_name(value):
+            value = ''.join('_' if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in value).strip(' .')[:120].rstrip(' .')
+            if not value: value = 'Audio'
+            if value.split('.')[0].upper() in {'CON','PRN','AUX','NUL', *('COM'+str(i) for i in range(1,10)), *('LPT'+str(i) for i in range(1,10))}: value = '_' + value
+            return value
+        def show():
+            win = ctk.CTkToplevel(self)
+            win.title('TeLoBajo v4 - Nombres de archivos')
+            win.geometry('760x520')
+            win.transient(self)
+            win.grab_set()
+            ctk.CTkLabel(win, text='Edita los nombres antes de descargar', font=ctk.CTkFont(size=19, weight='bold')).pack(pady=12)
+            panel = ctk.CTkScrollableFrame(win)
+            panel.pack(fill='both', expand=True, padx=15, pady=5)
+            import re
+            fields = []
+            originals = []
+            def clean(field, mode):
+                value = field.get()
+                if mode in ('parentesis', 'todo'):
+                    value = re.sub(r'\s*\([^()]*\)', '', value)
+                if mode in ('video', 'todo'):
+                    value = re.sub(r'(?i)\s*[-–—]?\s*\b(?:video oficial|official music video|official video|vídeo oficial)\b', '', value)
+                field.delete(0, 'end')
+                field.insert(0, value.strip(' -–—'))
+            def restore(field, title):
+                field.delete(0, 'end')
+                field.insert(0, safe_name(title))
+            for i, item in enumerate(entries):
+                title = item.get('title') or item.get('id') or 'Audio'
+                ctk.CTkLabel(panel, text=f'{i+1}. {title}', wraplength=650, justify='left').pack(anchor='w', padx=8, pady=(8,0))
+                field = ctk.CTkEntry(panel)
+                field.pack(fill='x', padx=8, pady=(0,5))
+                field.insert(0, safe_name(title))
+                fields.append(field)
+                originals.append(title)
+                tools = ctk.CTkFrame(panel, fg_color='transparent')
+                tools.pack(fill='x', padx=8, pady=(0,5))
+                for label, mode in [('Quitar paréntesis','parentesis'), ('Quitar Video Oficial','video'), ('Limpiar','todo')]:
+                    ctk.CTkButton(tools, text=label, width=125, command=lambda f=field,m=mode: clean(f,m)).pack(side='left', padx=3)
+                ctk.CTkButton(tools, text='Restaurar', width=90, command=lambda f=field,t=title: restore(f,t)).pack(side='left', padx=3)
+            bulk = ctk.CTkFrame(win, fg_color='transparent')
+            bulk.pack(pady=5)
+            ctk.CTkButton(bulk, text='Limpiar todos', command=lambda: [clean(f,'todo') for f in fields]).pack(side='left', padx=5)
+            ctk.CTkButton(bulk, text='Restaurar todos', command=lambda: [restore(f,t) for f,t in zip(fields, originals)]).pack(side='left', padx=5)
+            status = ctk.CTkLabel(win, text='', text_color='orange', wraplength=700)
+            status.pack()
+            def close():
+                win.destroy()
+                done.set()
+            def confirm():
+                names = [safe_name(f.get()) for f in fields]
+                if len({n.casefold() for n in names}) != len(names):
+                    status.configure(text='Hay nombres repetidos. Cambialos antes de continuar.')
+                    return
+                result.extend(names)
+                close()
+            buttons = ctk.CTkFrame(win, fg_color='transparent')
+            buttons.pack(pady=12)
+            ctk.CTkButton(buttons, text='Cancelar', command=close).pack(side='left', padx=8)
+            ctk.CTkButton(buttons, text='Confirmar y descargar', command=confirm).pack(side='left', padx=8)
+            win.protocol('WM_DELETE_WINDOW', close)
+        def guarded_show():
+            try: show()
+            except Exception as exc:
+                self.log(f'Error al abrir nombres: {exc}')
+                done.set()
+        self.after(0, guarded_show)
+        done.wait()
+        return result
+
+    def _named_template(self, name):
+        # Escape literal percent signs in yt-dlp output templates.
+        return os.path.join(self.download_folder, name).replace('%', '%%') + '.%(ext)s'
+
     def download_audio(self, url, fmt, quality, smart_mode, use_cookies, browser):
         # Formátum leképezése yt-dlp codec-re
         codec_map = {
@@ -457,11 +536,14 @@ class YouTubeConverterApp(ctk.CTk):
         if is_playlist:
             # Ez egy Playlist - Párhuzamos letöltés
             self.log(self.t["playlist_detected"].format(playlist_info.get('title')))
-            entries = list(playlist_info['entries'])
+            entries = [entry for entry in playlist_info['entries'] if entry]
+            if not entries: return []
+            names = self._choose_names(entries)
+            if not names: return []
             total_items = len(entries)
             self.log(f"Playlist elemek száma: {total_items}. Párhuzamos letöltés indítása...")
 
-            def download_entry(entry):
+            def download_entry(entry, name):
                 video_url = entry.get('url')
                 if not video_url:
                     video_url = f"https://www.youtube.com/watch?v={entry.get('id')}"
@@ -470,6 +552,8 @@ class YouTubeConverterApp(ctk.CTk):
                 thread_opts = ydl_opts.copy()
                 thread_opts['progress_hooks'] = []
                 thread_opts['quiet'] = True
+                thread_opts['outtmpl'] = self._named_template(name)
+                thread_opts['noplaylist'] = True
                 
                 with yt_dlp.YoutubeDL(thread_opts) as ydl_worker:
                     try:
@@ -484,7 +568,7 @@ class YouTubeConverterApp(ctk.CTk):
             completed = 0
             
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = [executor.submit(download_entry, entry) for entry in entries]
+                futures = [executor.submit(download_entry, entry, name) for entry, name in zip(entries, names)]
                 
                 for future in concurrent.futures.as_completed(futures):
                     result = future.result()
@@ -501,6 +585,9 @@ class YouTubeConverterApp(ctk.CTk):
 
         else:
             # Ez egy sima videó - Hagyományos módszer
+            names = self._choose_names([info])
+            if not names: return []
+            ydl_opts['outtmpl'] = self._named_template(names[0])
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 try:
                     info = ydl.extract_info(url, download=True)
@@ -682,24 +769,8 @@ class YouTubeConverterApp(ctk.CTk):
                 except Exception as e:
                     self.log(f"Tag error: {e}")
 
-            # Fájl átnevezése: Artist - Title.ext
-            # Tisztítjuk a fájlnevet (Unicode támogatással)
-            def sanitize_filename(name):
-                # Tiltott karakterek cseréje
-                keepcharacters = (' ', '.', '_', '-')
-                return "".join(c for c in name if c.isalnum() or c in keepcharacters).strip()
+            # Keep the filename confirmed by the user.
 
-            safe_artist = sanitize_filename(artist)
-            safe_title = sanitize_filename(title)
-            
-            new_filename = f"{safe_artist} - {safe_title}{ext}"
-            new_path = os.path.join(os.path.dirname(filename), new_filename)
-            
-            # Ha már létezik, nem írjuk felül
-            if not os.path.exists(new_path) and filename != new_path:
-                os.rename(filename, new_path)
-                self.log(f"Renamed to: {new_filename}")
-            
         except Exception as e:
             self.log(f"Metadata update error: {e}")
 
